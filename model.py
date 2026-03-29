@@ -109,6 +109,13 @@ def blend_scores(
     return blended
 
 
+def _mean_satisfaction(graph: nx.Graph, key: str = "satisfaction") -> float:
+    vals = [data[key] for _, data in graph.nodes(data=True)]
+    if not vals:
+        return 0.0
+    return sum(vals) / len(vals)
+
+
 def _satisfaction_std_dev(graph: nx.Graph, key: str = "satisfaction") -> float:
     vals = [data[key] for _, data in graph.nodes(data=True)]
     if not vals:
@@ -122,12 +129,12 @@ def generateInitialData(model: AgentModel):
     candidates = model["candidates"]
     ranking = random.sample(candidates, len(candidates))
     scores = ranking_to_scores(ranking)
-    satisfaction = (len(candidates) - ranking.index(candidates[0])) / len(candidates)
     return {
         "ranking": ranking,
         "scores": scores.copy(),
         "ideal": scores.copy(),
-        "satisfaction": satisfaction,
+        # Meaningful value set in _sync_satisfaction_from_election once all rankings exist
+        "satisfaction": 0.0,
     }
 
 
@@ -197,6 +204,24 @@ def _seed_nodes_watts_strogatz(model: AgentModel) -> None:
         graph.nodes[node].update(init_fn(model))
 
 
+def _sync_satisfaction_from_election(model: AgentModel) -> None:
+    """Run Stable Voting on current rankings and set satisfaction (no preference update).
+
+    Per-node initial data cannot know the global winner; this aligns ``satisfaction``
+    with the same definition as ``generateTimestepData`` at t = 0.
+    """
+    graph = model.get_graph()
+    candidates = model["candidates"]
+    all_rankings = [graph.nodes[n]["ranking"] for n in graph.nodes()]
+    margins = compute_margins(all_rankings, candidates)
+    winner = stable_voting(margins, candidates)
+    m = len(candidates) - 1
+    for n in graph.nodes():
+        winner_rank = graph.nodes[n]["ranking"].index(winner)
+        graph.nodes[n]["satisfaction"] = (m - winner_rank) / m
+    model["last_winner"] = winner
+
+
 # --- Model Construction ---
 def constructModel(**parameter_overrides) -> AgentModel:
     model = AgentModel()
@@ -205,8 +230,8 @@ def constructModel(**parameter_overrides) -> AgentModel:
             "num_nodes": 40,
             "graph_type": "watts_strogatz",
             "candidates": list(CANDIDATES),
-            "learning_rate": 0.15,
-            "winner_pull": 0.0,
+            "learning_rate": 0.3,
+            "winner_pull": 0.1,
             "stubbornness": 0.2,
             "convergence_data_key": "satisfaction",
             "convergence_std_dev": 0.02,
@@ -236,6 +261,7 @@ def constructModel(**parameter_overrides) -> AgentModel:
     else:
         model.initialize_graph()
 
+    _sync_satisfaction_from_election(model)
     return model
 
 
@@ -243,6 +269,7 @@ def run_simulation(
     max_timesteps: int = 500,
     convergence_std_dev: float | None = None,
     seed: int | None = None,
+    print_every: int = 20,
     **model_kwargs,
 ) -> tuple[AgentModel, list[str], bool, int]:
     """
@@ -250,6 +277,9 @@ def run_simulation(
     then advance until satisfaction std dev is below ``convergence_std_dev`` or
     ``max_timesteps``. Uses a local std dev check so Emergent does not print debug
     noise from ``is_converged``.
+
+    Mean satisfaction is printed at round 0, then every ``print_every`` timesteps,
+    on convergence, and once at the end if the last round was not already printed.
 
     Returns ``(model, winner_history, converged, steps)``.
     """
@@ -260,6 +290,12 @@ def run_simulation(
         model["convergence_std_dev"] = convergence_std_dev
     threshold = model["convergence_std_dev"]
 
+    g0 = model.get_graph()
+    print(
+        f"round {0:>4}  mean_satisfaction={_mean_satisfaction(g0):.6f}  "
+        "(after initial election sync, before any timestep)"
+    )
+
     winner_history: list[str] = []
     converged = False
     steps = 0
@@ -267,9 +303,19 @@ def run_simulation(
         model.timestep()
         steps += 1
         winner_history.append(model["last_winner"])
-        if _satisfaction_std_dev(model.get_graph()) <= threshold:
+        g = model.get_graph()
+        std_ok = _satisfaction_std_dev(g) <= threshold
+        if std_ok or (print_every > 0 and steps % print_every == 0):
+            print(f"round {steps:>4}  mean_satisfaction={_mean_satisfaction(g):.6f}")
+        if std_ok:
             converged = True
             break
+
+    if print_every > 0 and steps > 0 and not converged and steps % print_every != 0:
+        g = model.get_graph()
+        print(
+            f"round {steps:>4}  mean_satisfaction={_mean_satisfaction(g):.6f}  (final)"
+        )
 
     return model, winner_history, converged, steps
 
